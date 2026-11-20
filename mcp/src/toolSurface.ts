@@ -31,6 +31,7 @@
 
 import { filterToolsForReadOnlyMode } from "./readOnlyMode.js";
 import { TOOL_DEFINITIONS, type ToolDefinition } from "./tools.js";
+import { preserveToolDescription } from "./truncation.js";
 
 /**
  * Tools that are defined and validated but have no dispatch handler.
@@ -72,7 +73,7 @@ export interface AdvertisedToolDescriptor {
 export function advertisedTools(env: NodeJS.ProcessEnv = process.env): AdvertisedToolDescriptor[] {
   return filterToolsForReadOnlyMode(servableToolDefinitions(), env).map((tool) => ({
     name: tool.name,
-    description: tool.description,
+    description: preserveToolDescription(tool.name, tool.description),
     inputSchema: tool.inputSchema,
     annotations: tool.annotations,
     ...(tool.outputSchema ? { outputSchema: tool.outputSchema } : {}),

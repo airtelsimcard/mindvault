@@ -3,7 +3,11 @@ import {
   truncateResponse,
   DEFAULT_RESPONSE_BUDGET_BYTES,
   MAX_TOOL_DESCRIPTION_BYTES,
+  RESPONSE_TRUNCATION_NOTICE,
+  assertToolDescriptionIntact,
   assertToolDescriptionSafe,
+  isTruncatedResponse,
+  preserveToolDescription,
 } from "./truncation.js";
 import { TOOL_DEFINITIONS } from "./tools.js";
 
@@ -59,6 +63,48 @@ describe("truncateResponse", () => {
     const text = "X".repeat(1000);
     const result = truncateResponse(text, 200);
     expect(result).toContain("Use limit/offset pagination");
+  });
+
+  it("never trims text when kind is tool-description (#214)", () => {
+    const longDescription = "Detailed MCP tool contract description. ".repeat(60);
+    expect(Buffer.byteLength(longDescription, "utf-8")).toBeGreaterThan(MAX_TOOL_DESCRIPTION_BYTES);
+
+    const result = truncateResponse(longDescription, 200, { kind: "tool-description" });
+    expect(result).toBe(longDescription);
+    expect(isTruncatedResponse(result)).toBe(false);
+  });
+
+  it("never trims text when allowTruncation is false (#214)", () => {
+    const text = "B".repeat(2048);
+    expect(truncateResponse(text, 100, { allowTruncation: false })).toBe(text);
+  });
+});
+
+describe("tool description contract preservation (#214)", () => {
+  it("isTruncatedResponse detects truncated outputs and ignores verbatim text", () => {
+    const truncated = truncateResponse("Z".repeat(1000), 200);
+    expect(isTruncatedResponse(truncated)).toBe(true);
+    expect(isTruncatedResponse("Verbatim description text.")).toBe(false);
+  });
+
+  it("preserveToolDescription returns long descriptions verbatim without trimming", () => {
+    const longDescription = "Exact routing description. ".repeat(80);
+    expect(preserveToolDescription("mindvault_long_desc", longDescription)).toBe(longDescription);
+  });
+
+  it("preserveToolDescription rejects a description that already contains the truncation notice", () => {
+    const corrupted = `Shortened description${RESPONSE_TRUNCATION_NOTICE}`;
+    expect(() => preserveToolDescription("mindvault_broken", corrupted)).toThrow(
+      /mindvault_broken.*truncated/i,
+    );
+  });
+
+  it("assertToolDescriptionIntact passes for exact matches and rejects trimmed descriptions", () => {
+    const canonical = "Exact canonical tool description for MCP SDK routing.";
+    expect(() => assertToolDescriptionIntact("mindvault_ok", canonical, canonical)).not.toThrow();
+    expect(() =>
+      assertToolDescriptionIntact("mindvault_ok", canonical.slice(0, 20), canonical),
+    ).toThrow(/drifted from its canonical definition/);
   });
 });
 

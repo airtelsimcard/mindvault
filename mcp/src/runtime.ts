@@ -35,6 +35,7 @@ import {
   type TimeoutService,
 } from "./httpTimeout.js";
 import { writeAtomically } from "./stateBackup.js";
+import { reconcilePurchaseHistoryForState } from "./purchaseHistory.js";
 import {
   formatRetryLog,
   isIdempotentMethod,
@@ -184,6 +185,7 @@ function applyRestoredState(state: ProfileState): void {
   profiles = state.profiles;
   activeProfileName = state.activeProfile;
   saveState();
+  reconcilePurchaseHistoryForState(state);
 }
 
 function loadState(): void {

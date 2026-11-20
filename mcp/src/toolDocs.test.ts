@@ -11,13 +11,16 @@ import { existsSync, readFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import * as prettier from "prettier";
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it } from "vitest";
 
+import { READ_ONLY_ENV_VAR } from "./readOnlyMode.js";
+import { advertisedTools } from "./toolSurface.js";
 import {
   GENERATED_MARKER,
   groupOf,
   renderToolReference,
   renderToolSummary,
+  resolveDocTools,
   TOOL_DOC_TARGETS,
   TOOL_REFERENCE_PATH,
   TOOL_SUMMARY_PATH,
@@ -84,9 +87,76 @@ describe.each(TOOL_DOC_TARGETS.map((t) => [t.relativePath, t] as const))(
     it.skipIf(!existsSync(absolute))(
       "is byte-for-byte what the generator writes (run: pnpm generate-tool-docs)",
       async () => {
-        const expected = await formatted(target.render(TOOL_DEFINITIONS), relativePath);
+        const expected = await formatted(
+          target.render(TOOL_DEFINITIONS, { readOnly: false }),
+          relativePath,
+        );
         expect(readFileSync(absolute, "utf-8")).toBe(expected);
       },
     );
   },
 );
+
+describe("read-only mode doc rendering (#212)", () => {
+  afterEach(() => {
+    delete process.env[READ_ONLY_ENV_VAR];
+  });
+
+  it("matches the advertised ListTools surface in both full and read-only modes", () => {
+    const fullDocs = resolveDocTools(TOOL_DEFINITIONS, { env: {} });
+    expect(fullDocs.readOnly).toBe(false);
+    expect(fullDocs.tools.map((t) => t.name)).toEqual(advertisedTools({}).map((t) => t.name));
+
+    const roEnv = { [READ_ONLY_ENV_VAR]: "1" };
+    const roDocs = resolveDocTools(TOOL_DEFINITIONS, { env: roEnv });
+    expect(roDocs.readOnly).toBe(true);
+    expect(roDocs.tools.map((t) => t.name)).toEqual(advertisedTools(roEnv).map((t) => t.name));
+    expect(roDocs.tools.length).toBeLessThan(fullDocs.tools.length);
+  });
+
+  it("omits mutating tools and empty groups from renderToolReference when read-only mode is active", () => {
+    const roEnv = { [READ_ONLY_ENV_VAR]: "1" };
+    const reference = renderToolReference(TOOL_DEFINITIONS, { env: roEnv });
+    const readOnlyTools = TOOL_DEFINITIONS.filter((t) => t.annotations.readOnlyHint);
+    const mutatingTools = TOOL_DEFINITIONS.filter((t) => !t.annotations.readOnlyHint);
+
+    expect(reference).toContain("Read-only mode active");
+    expect(reference).toContain(`**${readOnlyTools.length} tools**`);
+    expect(reference).not.toContain("## On-chain Management");
+
+    for (const tool of readOnlyTools) {
+      expect(reference, `${tool.name} should appear in read-only reference`).toContain(
+        `\`${tool.name}\``,
+      );
+    }
+    for (const tool of mutatingTools) {
+      expect(reference, `${tool.name} must be omitted from read-only reference`).not.toContain(
+        `| \`${tool.name}\` |`,
+      );
+    }
+  });
+
+  it("omits mutating tools from renderToolSummary when read-only mode is active", () => {
+    const summary = renderToolSummary(TOOL_DEFINITIONS, { readOnly: true });
+    const readOnlyTools = TOOL_DEFINITIONS.filter((t) => t.annotations.readOnlyHint);
+    const mutatingTools = TOOL_DEFINITIONS.filter((t) => !t.annotations.readOnlyHint);
+
+    expect(summary).toContain(`in read-only mode (${readOnlyTools.length} tools`);
+    for (const tool of readOnlyTools) {
+      expect(summary).toContain(`- \`${tool.name}\`: `);
+    }
+    for (const tool of mutatingTools) {
+      expect(summary).not.toContain(`- \`${tool.name}\`: `);
+    }
+  });
+
+  it("reflects process.env.MINDVAULT_READ_ONLY when options are omitted", () => {
+    process.env[READ_ONLY_ENV_VAR] = "1";
+    const reference = renderToolReference(TOOL_DEFINITIONS);
+    const summary = renderToolSummary(TOOL_DEFINITIONS);
+
+    expect(reference).toContain("Read-only mode active");
+    expect(reference).not.toContain("| `mindvault_buy` |");
+    expect(summary).not.toContain("- `mindvault_buy`: ");
+  });
+});

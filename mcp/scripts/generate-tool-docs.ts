@@ -14,6 +14,10 @@
  * Usage:
  *   pnpm --filter @mindvault/mcp generate-tool-docs          # write both files
  *   pnpm --filter @mindvault/mcp check-tool-docs             # exit 1 if either is stale
+ *   MINDVAULT_READ_ONLY=1 pnpm --filter @mindvault/mcp generate-tool-docs
+ *                                                            # write read-only mode docs
+ *   pnpm --filter @mindvault/mcp generate-tool-docs -- --read-only
+ *                                                            # write read-only mode docs
  *
  * Output is passed through prettier with the repository configuration before
  * it is written or compared, because the commit hook (`lint-staged`) formats
@@ -35,10 +39,17 @@ import { fileURLToPath } from "node:url";
 import * as prettier from "prettier";
 
 import { TOOL_DEFINITIONS } from "../src/tools.js";
-import { REGENERATE_COMMAND, TOOL_DOC_TARGETS, toolDocFreshness } from "../src/toolDocs.js";
+import { readOnlyModeEnabled } from "../src/readOnlyMode.js";
+import {
+  REGENERATE_COMMAND,
+  resolveDocTools,
+  TOOL_DOC_TARGETS,
+  toolDocFreshness,
+} from "../src/toolDocs.js";
 
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..", "..");
 const checkOnly = process.argv.includes("--check");
+const readOnly = process.argv.includes("--read-only") || readOnlyModeEnabled(process.env);
 
 /** Format exactly as `lint-staged` would for this path. */
 async function formatForPath(content: string, relativePath: string): Promise<string> {
@@ -49,12 +60,17 @@ async function formatForPath(content: string, relativePath: string): Promise<str
 
 async function main(): Promise<void> {
   const mode = checkOnly ? "checking" : "generating";
-  console.log(`MindVault MCP — ${mode} tool docs (${TOOL_DEFINITIONS.length} tools)`);
+  const { tools: activeTools } = resolveDocTools(TOOL_DEFINITIONS, { readOnly });
+  const modeSuffix = readOnly ? ", read-only mode" : "";
+  console.log(`MindVault MCP — ${mode} tool docs (${activeTools.length} tools${modeSuffix})`);
 
   let stale = 0;
   for (const target of TOOL_DOC_TARGETS) {
     const absolute = join(repoRoot, target.relativePath);
-    const expected = await formatForPath(target.render(TOOL_DEFINITIONS), target.relativePath);
+    const expected = await formatForPath(
+      target.render(TOOL_DEFINITIONS, { readOnly }),
+      target.relativePath,
+    );
 
     if (!checkOnly) {
       mkdirSync(dirname(absolute), { recursive: true });
@@ -84,7 +100,7 @@ async function main(): Promise<void> {
     return;
   }
 
-  console.log(`\n✓ Tool docs written (${TOOL_DEFINITIONS.length} tools)`);
+  console.log(`\n✓ Tool docs written (${activeTools.length} tools${modeSuffix})`);
 }
 
 main().catch((error) => {

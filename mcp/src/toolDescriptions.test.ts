@@ -23,6 +23,8 @@ import { existsSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { TOOL_DEFINITIONS } from "./tools.js";
+import { advertisedTools } from "./toolSurface.js";
+import { assertToolDescriptionIntact, isTruncatedResponse } from "./truncation.js";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const docPath = join(here, "..", "..", "docs", "mcp-tool-reference.md");
@@ -53,6 +55,22 @@ describe("TOOL_DEFINITIONS — description quality", () => {
     const names = TOOL_DEFINITIONS.map((t) => t.name);
     const unique = new Set(names);
     expect(unique.size).toBe(names.length);
+  });
+
+  it("advertised tool descriptions are preserved verbatim without truncation (#214)", () => {
+    const canonicalByName = new Map(TOOL_DEFINITIONS.map((t) => [t.name, t.description]));
+    for (const env of [{}, { MINDVAULT_READ_ONLY: "1" }]) {
+      for (const tool of advertisedTools(env)) {
+        const canonical = canonicalByName.get(tool.name);
+        expect(canonical, `${tool.name} has a canonical definition`).toBeDefined();
+        expect(isTruncatedResponse(tool.description), `${tool.name} must not be truncated`).toBe(
+          false,
+        );
+        expect(() =>
+          assertToolDescriptionIntact(tool.name, tool.description, canonical!),
+        ).not.toThrow();
+      }
+    }
   });
 });
 

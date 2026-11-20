@@ -2,18 +2,25 @@
  * Tests for local purchase receipt store and mindvault_purchase_history filters.
  */
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
-import { mkdtempSync, rmSync } from "fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "fs";
 import { join } from "path";
 import { tmpdir } from "os";
 import {
   _clearPurchases,
+  _setPurchaseHistoryEpoch,
+  _setPurchaseHistoryStateFilePath,
   _setPurchasesFilePath,
+  currentPurchaseHistoryEpoch,
   formatPurchaseHistory,
   listPurchases,
+  loadPurchaseHistory,
   normalizePurchaseHistoryFilter,
   purchaseHistoryTool,
   PurchaseHistoryError,
+  reconcilePurchaseHistoryForState,
   recordPurchase,
+  resetPurchaseHistory,
+  walletContextFingerprint,
 } from "./purchaseHistory.js";
 
 // explorerTxUrl reads HORIZON_URL to build the base explorer URL.
@@ -37,6 +44,8 @@ describe("purchaseHistory", () => {
 
   afterEach(() => {
     _setPurchasesFilePath(null);
+    _setPurchaseHistoryEpoch(null);
+    _setPurchaseHistoryStateFilePath(null);
     rmSync(dir, { recursive: true, force: true });
   });
 
@@ -248,5 +257,175 @@ describe("purchaseHistory", () => {
     const mainnetOut = JSON.parse(formatPurchaseHistory(listPurchases(), {}, "public"));
     expect(mainnetOut.purchases[0].explorerUrl).toContain("public");
     expect(mainnetOut.purchases[0].explorerUrl).toContain("mainhash");
+  });
+
+  describe("reset and backup epoch isolation (#211)", () => {
+    const walletA = { publicKey: "GWALLET_A", secretKey: "SSECRET_A" };
+    const walletB = { publicKey: "GWALLET_B", secretKey: "SSECRET_B" };
+
+    function writeStateFile(
+      profiles: Record<string, { wallet?: { publicKey: string; secretKey: string } }>,
+      activeProfile = "default",
+    ): void {
+      writeFileSync(
+        join(dir, "state.json"),
+        JSON.stringify({ version: 1, activeProfile, profiles }, null, 2),
+        { mode: 0o600 },
+      );
+    }
+
+    it("preserves the active epoch across consecutive recordPurchase calls", () => {
+      const epoch = resetPurchaseHistory({ all: true });
+      expect(epoch).toBeTruthy();
+      expect(currentPurchaseHistoryEpoch()).toBe(epoch);
+
+      recordPurchase({
+        resourceId: "res-1",
+        amount: "1.00",
+        network: "stellar:testnet",
+        txHash: "tx-1",
+        receiptRef: null,
+        timestamp: "2026-01-01T00:00:00.000Z",
+      });
+      recordPurchase({
+        resourceId: "res-2",
+        amount: "2.00",
+        network: "stellar:testnet",
+        txHash: "tx-2",
+        receiptRef: null,
+        timestamp: "2026-01-02T00:00:00.000Z",
+      });
+
+      const store = loadPurchaseHistory();
+      expect(store.epoch).toBe(epoch);
+      expect(store.purchases).toHaveLength(2);
+    });
+
+    it("drops a stale pre-reset purchases backup instead of merging with post-reset receipts", () => {
+      const purchasesPath = join(dir, "purchases.json");
+      writeStateFile({ default: { wallet: walletA } });
+      recordPurchase({
+        resourceId: "pre-reset-res",
+        amount: "1.00",
+        network: "stellar:testnet",
+        txHash: "tx-old",
+        receiptRef: null,
+        profile: "default",
+      });
+      const staleBackupBytes = readFileSync(purchasesPath, "utf-8");
+
+      // Simulate mindvault_reset (all=true) followed by a new wallet.
+      const newEpoch = resetPurchaseHistory({ all: true });
+      writeStateFile({ default: { wallet: walletB } });
+
+      // Stale backup from before reset is copied back over purchases.json.
+      writeFileSync(purchasesPath, staleBackupBytes, { mode: 0o600 });
+
+      expect(listPurchases()).toEqual([]);
+
+      // Recording a new purchase starts fresh under the post-reset epoch.
+      recordPurchase({
+        resourceId: "post-reset-res",
+        amount: "2.00",
+        network: "stellar:testnet",
+        txHash: "tx-new",
+        receiptRef: null,
+        profile: "default",
+      });
+      const loaded = loadPurchaseHistory();
+      expect(loaded.epoch).toBe(newEpoch);
+      expect(loaded.purchases.map((p) => p.resourceId)).toEqual(["post-reset-res"]);
+    });
+
+    it("clears only the reset profile on single-profile reset while rotating the epoch", () => {
+      const purchasesPath = join(dir, "purchases.json");
+      writeStateFile({ buyer: { wallet: walletA }, publisher: { wallet: walletB } }, "buyer");
+      recordPurchase({
+        resourceId: "buyer-res",
+        amount: "1.00",
+        network: "stellar:testnet",
+        txHash: null,
+        receiptRef: null,
+        profile: "buyer",
+      });
+      recordPurchase({
+        resourceId: "publisher-res",
+        amount: "3.00",
+        network: "stellar:testnet",
+        txHash: null,
+        receiptRef: null,
+        profile: "publisher",
+      });
+      const staleBackupBytes = readFileSync(purchasesPath, "utf-8");
+
+      // Clear only the buyer profile in state and purchase history.
+      writeStateFile({ publisher: { wallet: walletB } }, "buyer");
+      resetPurchaseHistory({ all: false, profile: "buyer" });
+
+      expect(listPurchases().map((p) => p.resourceId)).toEqual(["publisher-res"]);
+
+      // A stale pre-reset backup cannot resurrect buyer's cleared receipts.
+      writeFileSync(purchasesPath, staleBackupBytes, { mode: 0o600 });
+      expect(listPurchases()).toEqual([]);
+    });
+
+    it("prevents merging receipts when a stale state backup restores a different wallet context", () => {
+      // Wallet B buys after a reset.
+      writeStateFile({ default: { wallet: walletB } });
+      recordPurchase({
+        resourceId: "wallet-b-res",
+        amount: "4.00",
+        network: "stellar:testnet",
+        txHash: "tx-b",
+        receiptRef: null,
+        profile: "default",
+      });
+      expect(listPurchases().map((p) => p.resourceId)).toEqual(["wallet-b-res"]);
+
+      // A stale state.json backup containing Wallet A is restored directly on disk.
+      writeStateFile({ default: { wallet: walletA } });
+      expect(listPurchases()).toEqual([]);
+
+      // Wallet A's subsequent purchase does not merge Wallet B's receipt.
+      recordPurchase({
+        resourceId: "wallet-a-res",
+        amount: "1.50",
+        network: "stellar:testnet",
+        txHash: "tx-a",
+        receiptRef: null,
+        profile: "default",
+      });
+      expect(listPurchases().map((p) => p.resourceId)).toEqual(["wallet-a-res"]);
+    });
+
+    it("reconcilePurchaseHistoryForState drops foreign wallet receipts and advances epoch", () => {
+      writeStateFile({ default: { wallet: walletB } });
+      recordPurchase({
+        resourceId: "wallet-b-res",
+        amount: "2.00",
+        network: "stellar:testnet",
+        txHash: "tx-b",
+        receiptRef: null,
+        profile: "default",
+      });
+      const beforeEpoch = currentPurchaseHistoryEpoch();
+
+      // Restoring Wallet A via mindvault_restore_state reconciles purchase history.
+      writeStateFile({ default: { wallet: walletA } });
+      const afterEpoch = reconcilePurchaseHistoryForState({
+        profiles: { default: { wallet: walletA } },
+      });
+
+      expect(afterEpoch).not.toBe(beforeEpoch);
+      expect(listPurchases()).toEqual([]);
+    });
+
+    it("walletContextFingerprint never embeds secret keys and distinguishes keypairs", () => {
+      const fpA = walletContextFingerprint(walletA);
+      const fpB = walletContextFingerprint(walletB);
+      expect(fpA).not.toBe(fpB);
+      expect(fpA).not.toContain(walletA.secretKey);
+      expect(fpB).not.toContain(walletB.secretKey);
+    });
   });
 });

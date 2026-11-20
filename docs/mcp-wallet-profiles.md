@@ -155,9 +155,15 @@ Notes:
 - The guard is independent of the mainnet guardrail: on mainnet a reset needs
   both `confirmMainnet` and `confirm`.
 - Back up first with `mindvault_backup_state` if the credentials still matter.
+- Purchase history (`~/.mindvault/purchases.json`) is bound to a persisted
+  epoch (`.purchases-epoch`) and one-way per-profile wallet key fingerprints.
+  Confirmed `mindvault_reset` and `mindvault_restore_state` calls advance the
+  epoch and drop receipts from cleared or superseded wallet contexts, so a stale
+  backup restored after a reset cannot merge receipts across different wallets.
 
-Unit coverage: [`mcp/src/resetGuard.test.ts`](../mcp/src/resetGuard.test.ts) and
-[`mcp/src/resetTool.test.ts`](../mcp/src/resetTool.test.ts).
+Unit coverage: [`mcp/src/resetGuard.test.ts`](../mcp/src/resetGuard.test.ts),
+[`mcp/src/resetTool.test.ts`](../mcp/src/resetTool.test.ts), and
+[`mcp/src/purchaseHistory.test.ts`](../mcp/src/purchaseHistory.test.ts).
 
 ## Example
 

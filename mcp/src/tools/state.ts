@@ -25,6 +25,7 @@ import {
 import { formatResetPreview, isResetConfirmed } from "../resetGuard.js";
 import { mapRegistryError, mcpError } from "../errorMapping.js";
 import { assertMainnetMutationAllowed } from "../mainnetGuardrails.js";
+import { resetPurchaseHistory } from "../purchaseHistory.js";
 
 export function backupState(passphrase: string, confirm: unknown = false): string {
   if (!isResetConfirmed(confirm)) {
@@ -59,12 +60,14 @@ export function resetState(all: boolean, confirm: unknown = false): string {
     } catch (err) {
       return `All profiles cleared from memory. Warning: could not delete state file (${STATE_FILE}): ${err}`;
     }
+    resetPurchaseHistory({ all: true });
     return `Reset complete. All profiles removed from memory and disk.\nState file: ${STATE_FILE}`;
   }
 
   const name = activeProfileName;
   delete profiles[name];
   saveState();
+  resetPurchaseHistory({ all: false, profile: name });
   return [
     `Profile "${name}" cleared (wallet and publisher API key removed).`,
     `Remaining profiles: ${Object.keys(profiles).length}.`,

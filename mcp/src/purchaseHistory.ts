@@ -6,6 +6,7 @@
  * by resource id and network. Errors are deterministic and agent-safe.
  */
 
+import { createHash, randomBytes } from "crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "fs";
 import { dirname, join } from "path";
 import { homedir } from "os";
@@ -15,11 +16,11 @@ import type { ExplorerNetwork } from "@mindvault/registry-client";
 export const PURCHASE_HISTORY_VERSION = 1 as const;
 
 /**
- * Identity of the state file the receipts belong to. `mindvault_reset` rewrites
- * the state file, so a backup restored over it would otherwise merge a different
- * wallet's receipts into this one (#846).
+ * Default epoch when no state-file reset or restore has rotated the purchase
+ * history epoch yet. Keeping the default empty preserves compatibility with
+ * legacy `purchases.json` files that predate epoch tracking (#211).
  */
-export const PURCHASE_HISTORY_EPOCH = process.env.MINDVAULT_PURCHASES_EPOCH ?? "";
+export const PURCHASE_HISTORY_EPOCH = "";
 
 /** One locally persisted purchase receipt. */
 export interface PurchaseReceipt {
@@ -69,8 +70,19 @@ export interface PurchaseHistoryFilter {
 
 export interface PurchaseHistoryFile {
   version: typeof PURCHASE_HISTORY_VERSION;
-  /** State-file epoch the receipts were recorded under; a mismatch is dropped (#846). */
+  /**
+   * State-file epoch the receipts were recorded under; a mismatch against the
+   * active epoch drops stale receipts rather than merging across reset or
+   * restored state files (#211).
+   */
   epoch?: string;
+  /**
+   * Per-profile one-way SHA-256 fingerprints of the wallet keypair active when
+   * receipts were recorded (never stores secret keys). Prevents merging
+   * receipts when a stale state backup restores a different wallet's private
+   * key context (#211).
+   */
+  walletContexts?: Record<string, string>;
   purchases: PurchaseReceipt[];
 }
 
@@ -82,21 +94,149 @@ export class PurchaseHistoryError extends Error {
 }
 
 const DEFAULT_FILE = join(homedir(), ".mindvault", "purchases.json");
+const EPOCH_FILE_NAME = ".purchases-epoch";
 
 /** Override path for tests; null restores the default. */
 let purchasesFileOverride: string | null = null;
+/** Optional epoch override for tests; null reads the persisted epoch file. */
+let epochOverride: string | null = null;
+/** Optional state-file override for tests; null resolves sibling state.json. */
+let stateFileOverride: string | null = null;
 
 /** Test helper: point the store at a temp file (or reset with null). */
 export function _setPurchasesFilePath(path: string | null): void {
   purchasesFileOverride = path;
 }
 
+/** Test helper: override the active epoch (or pass null to read from disk). */
+export function _setPurchaseHistoryEpoch(epoch: string | null): void {
+  epochOverride = epoch;
+}
+
+/** Test helper: point state-context lookup at a specific state file (or null). */
+export function _setPurchaseHistoryStateFilePath(path: string | null): void {
+  stateFileOverride = path;
+}
+
 export function purchasesFilePath(): string {
   return purchasesFileOverride ?? process.env.MINDVAULT_PURCHASES_FILE ?? DEFAULT_FILE;
 }
 
-function emptyStore(): PurchaseHistoryFile {
-  return { version: PURCHASE_HISTORY_VERSION, epoch: PURCHASE_HISTORY_EPOCH, purchases: [] };
+/** Path of the epoch anchor file paired with the active purchases store. */
+export function purchasesEpochFilePath(): string {
+  return join(dirname(purchasesFilePath()), EPOCH_FILE_NAME);
+}
+
+/** Path of the wallet state file paired with the active purchases store. */
+export function purchaseHistoryStateFilePath(): string {
+  return stateFileOverride ?? join(dirname(purchasesFilePath()), "state.json");
+}
+
+/**
+ * Derive a one-way fingerprint for a wallet keypair.
+ *
+ * Binds recorded receipts to the wallet's private-key context without ever
+ * persisting secret key material in `purchases.json`.
+ */
+export function walletContextFingerprint(wallet: { publicKey: string; secretKey: string }): string {
+  return createHash("sha256")
+    .update(wallet.publicKey)
+    .update("\0")
+    .update(wallet.secretKey)
+    .digest("hex")
+    .slice(0, 32);
+}
+
+/** Generate a fresh, unpredictable epoch identifier for reset/restore boundaries. */
+export function createPurchaseHistoryEpoch(): string {
+  return randomBytes(16).toString("hex");
+}
+
+/** Return the active purchase-history epoch (empty string if none has been set). */
+export function currentPurchaseHistoryEpoch(): string {
+  if (epochOverride !== null) return epochOverride;
+  const epochFile = purchasesEpochFilePath();
+  if (!existsSync(epochFile)) return PURCHASE_HISTORY_EPOCH;
+  try {
+    return readFileSync(epochFile, "utf-8").trim();
+  } catch {
+    return PURCHASE_HISTORY_EPOCH;
+  }
+}
+
+function writeEpochFile(epoch: string): void {
+  const epochFile = purchasesEpochFilePath();
+  mkdirSync(dirname(epochFile), { recursive: true });
+  writeFileSync(epochFile, `${epoch}\n`, { mode: 0o600 });
+}
+
+function isWalletPair(value: unknown): value is { publicKey: string; secretKey: string } {
+  if (!value || typeof value !== "object") return false;
+  const w = value as Record<string, unknown>;
+  return (
+    typeof w.publicKey === "string" &&
+    w.publicKey.length > 0 &&
+    typeof w.secretKey === "string" &&
+    w.secretKey.length > 0
+  );
+}
+
+/** Extract per-profile wallet fingerprints from a persisted or in-memory state object. */
+export function extractWalletContexts(raw: unknown): Record<string, string> {
+  const contexts: Record<string, string> = {};
+  if (!raw || typeof raw !== "object") return contexts;
+  const obj = raw as Record<string, unknown>;
+
+  if (obj.profiles && typeof obj.profiles === "object" && !Array.isArray(obj.profiles)) {
+    for (const [name, value] of Object.entries(obj.profiles as Record<string, unknown>)) {
+      if (!value || typeof value !== "object") continue;
+      const wallet = (value as Record<string, unknown>).wallet;
+      if (isWalletPair(wallet)) {
+        contexts[name] = walletContextFingerprint(wallet);
+      }
+    }
+    return contexts;
+  }
+
+  // Legacy single-wallet state shape.
+  if (isWalletPair(obj.wallet)) {
+    contexts.default = walletContextFingerprint(obj.wallet);
+  }
+  return contexts;
+}
+
+function readActiveWalletContexts(): Record<string, string> | null {
+  const stateFile = purchaseHistoryStateFilePath();
+  if (!existsSync(stateFile)) return null;
+  try {
+    const parsed = JSON.parse(readFileSync(stateFile, "utf-8")) as unknown;
+    return extractWalletContexts(parsed);
+  } catch {
+    return null;
+  }
+}
+
+function parseWalletContexts(raw: unknown): Record<string, string> | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const out: Record<string, string> = {};
+  for (const [name, value] of Object.entries(raw as Record<string, unknown>)) {
+    if (typeof value === "string" && value.length > 0) {
+      out[name] = value;
+    }
+  }
+  return Object.keys(out).length > 0 ? out : null;
+}
+
+function emptyStore(
+  epoch: string = currentPurchaseHistoryEpoch(),
+  walletContexts?: Record<string, string> | null,
+): PurchaseHistoryFile {
+  return {
+    version: PURCHASE_HISTORY_VERSION,
+    ...(epoch ? { epoch } : {}),
+    ...(walletContexts && Object.keys(walletContexts).length > 0 ? { walletContexts } : {}),
+    purchases: [],
+  };
 }
 
 function isReceipt(value: unknown): value is PurchaseReceipt {
@@ -116,21 +256,66 @@ function isReceipt(value: unknown): value is PurchaseReceipt {
 /** Load the purchase store. Corrupted / missing files yield an empty history. */
 export function loadPurchaseHistory(): PurchaseHistoryFile {
   const file = purchasesFilePath();
-  if (!existsSync(file)) return emptyStore();
+  const activeEpoch = currentPurchaseHistoryEpoch();
+  const activeContexts = readActiveWalletContexts();
+
+  if (!existsSync(file)) return emptyStore(activeEpoch, activeContexts);
   try {
     const raw = JSON.parse(readFileSync(file, "utf-8"));
     if (!raw || typeof raw !== "object" || !Array.isArray(raw.purchases)) {
-      return emptyStore();
+      return emptyStore(activeEpoch, activeContexts);
     }
-    // Receipts from a previous state file (pre-reset or a restored backup) are
-    // a different wallet's history; never merge them into the active one (#846).
-    if ((raw.epoch ?? "") !== PURCHASE_HISTORY_EPOCH) {
-      return emptyStore();
+    // 1. Epoch isolation: receipts from a previous state file (pre-reset or a
+    // restored stale backup) must never merge into the active epoch (#211).
+    const fileEpoch = typeof raw.epoch === "string" ? raw.epoch : "";
+    if (fileEpoch !== activeEpoch) {
+      return emptyStore(activeEpoch, activeContexts);
     }
-    const purchases = raw.purchases.filter(isReceipt);
-    return { version: PURCHASE_HISTORY_VERSION, purchases };
+
+    const fileContexts = parseWalletContexts(raw.walletContexts);
+
+    // 2. Wallet-context isolation: if a stale state backup replaced state.json
+    // with a different wallet's private key context, drop receipts bound to the
+    // superseded wallet context rather than merging them (#211).
+    const purchases = raw.purchases.filter((item: unknown): item is PurchaseReceipt => {
+      if (!isReceipt(item)) return false;
+      if (!activeContexts || !fileContexts) return true;
+
+      if (item.profile) {
+        const recordedCtx = fileContexts[item.profile];
+        const currentCtx = activeContexts[item.profile];
+        if (recordedCtx && recordedCtx !== currentCtx) return false;
+        return true;
+      }
+
+      // Unscoped receipts (no profile) are dropped if any recorded wallet
+      // context in the file no longer matches the active state file.
+      for (const [name, recordedCtx] of Object.entries(fileContexts)) {
+        if (activeContexts[name] !== recordedCtx) return false;
+      }
+      return true;
+    });
+
+    const mergedContexts: Record<string, string> = {};
+    if (fileContexts) {
+      for (const receipt of purchases) {
+        if (receipt.profile && fileContexts[receipt.profile]) {
+          mergedContexts[receipt.profile] = fileContexts[receipt.profile];
+        }
+      }
+    }
+    if (activeContexts) {
+      Object.assign(mergedContexts, activeContexts);
+    }
+
+    return {
+      version: PURCHASE_HISTORY_VERSION,
+      ...(activeEpoch ? { epoch: activeEpoch } : {}),
+      ...(Object.keys(mergedContexts).length > 0 ? { walletContexts: mergedContexts } : {}),
+      purchases,
+    };
   } catch {
-    return emptyStore();
+    return emptyStore(activeEpoch, activeContexts);
   }
 }
 
@@ -138,6 +323,94 @@ function persist(store: PurchaseHistoryFile): void {
   const file = purchasesFilePath();
   mkdirSync(dirname(file), { recursive: true });
   writeFileSync(file, JSON.stringify(store, null, 2), { mode: 0o600 });
+}
+
+/**
+ * Advance the purchase-history epoch on `mindvault_reset` so pre-reset receipts
+ * (and any stale backup restored over the post-reset file) cannot merge into a
+ * new wallet's history (#211).
+ */
+export function resetPurchaseHistory(
+  options: { all?: boolean; profile?: string } = { all: true },
+): string {
+  const clearAll = options.all !== false || !options.profile;
+  const previous = clearAll ? null : loadPurchaseHistory();
+  const nextEpoch = createPurchaseHistoryEpoch();
+
+  writeEpochFile(nextEpoch);
+  if (epochOverride !== null) {
+    epochOverride = nextEpoch;
+  }
+
+  if (clearAll || !previous) {
+    persist(emptyStore(nextEpoch));
+    return nextEpoch;
+  }
+
+  const clearedProfile = options.profile!;
+  const retained = previous.purchases.filter((receipt) => {
+    if (receipt.profile === clearedProfile) return false;
+    if (!receipt.profile && clearedProfile === "default") return false;
+    return true;
+  });
+
+  const nextContexts: Record<string, string> = {};
+  if (previous.walletContexts) {
+    for (const [name, ctx] of Object.entries(previous.walletContexts)) {
+      if (name !== clearedProfile) nextContexts[name] = ctx;
+    }
+  }
+  const activeContexts = readActiveWalletContexts();
+  if (activeContexts) {
+    for (const [name, ctx] of Object.entries(activeContexts)) {
+      if (name !== clearedProfile) nextContexts[name] = ctx;
+    }
+  }
+
+  persist({
+    version: PURCHASE_HISTORY_VERSION,
+    epoch: nextEpoch,
+    ...(Object.keys(nextContexts).length > 0 ? { walletContexts: nextContexts } : {}),
+    purchases: retained,
+  });
+  return nextEpoch;
+}
+
+/**
+ * Reconcile purchase history when a state backup is restored via
+ * `mindvault_restore_state` (#211).
+ *
+ * Advances the epoch and drops any receipt whose recorded wallet key context
+ * does not match the restored state's wallet context, preventing a stale backup
+ * restored after reset from merging receipts across different wallets.
+ */
+export function reconcilePurchaseHistoryForState(state: {
+  profiles: Record<string, { wallet?: { publicKey: string; secretKey: string } }>;
+}): string {
+  const previous = loadPurchaseHistory();
+  const restoredContexts = extractWalletContexts(state);
+  const nextEpoch = createPurchaseHistoryEpoch();
+
+  writeEpochFile(nextEpoch);
+  if (epochOverride !== null) {
+    epochOverride = nextEpoch;
+  }
+
+  const prevContexts = previous.walletContexts ?? {};
+  const retained = previous.purchases.filter((receipt) => {
+    if (!receipt.profile) return false;
+    const prevCtx = prevContexts[receipt.profile];
+    const nextCtx = restoredContexts[receipt.profile];
+    return Boolean(prevCtx && nextCtx && prevCtx === nextCtx);
+  });
+
+  persist({
+    version: PURCHASE_HISTORY_VERSION,
+    epoch: nextEpoch,
+    ...(Object.keys(restoredContexts).length > 0 ? { walletContexts: restoredContexts } : {}),
+    purchases: retained,
+  });
+  return nextEpoch;
 }
 
 /**
@@ -169,6 +442,15 @@ export function recordPurchase(
   };
 
   const store = loadPurchaseHistory();
+  const activeEpoch = currentPurchaseHistoryEpoch();
+  const activeContexts = readActiveWalletContexts();
+
+  if (activeEpoch) {
+    store.epoch = activeEpoch;
+  }
+  if (activeContexts && Object.keys(activeContexts).length > 0) {
+    store.walletContexts = { ...(store.walletContexts ?? {}), ...activeContexts };
+  }
   store.purchases.push(receipt);
   persist(store);
   return receipt;

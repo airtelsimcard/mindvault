@@ -45,3 +45,19 @@ additional rows.
 These guarantees are additive: existing clients that read JSONL or CSV exports
 continue to work, since escaping only affects values that would otherwise be
 ambiguous or unsafe.
+
+## Tool descriptions and ListTools surface
+
+- **Verbatim tool descriptions:** `mcp/src/truncation.ts` truncates tool _call
+  results_ only, never tool _definition descriptions_. Some MCP SDK clients key
+  tools by exact description text for routing, so trimming a description alters
+  the advertised contract. `truncateResponse` returns text verbatim when called
+  with `{ kind: "tool-description" }` or `{ allowTruncation: false }`, and
+  `advertisedTools()` in `mcp/src/toolSurface.ts` enforces
+  `preserveToolDescription` so truncated descriptions can never be advertised.
+- **Active read-only mode documentation:** when `MINDVAULT_READ_ONLY` is set
+  (or `--read-only` is passed to `scripts/generate-tool-docs.ts`), both
+  `renderToolReference` and `renderToolSummary` in `mcp/src/toolDocs.ts` filter
+  through the same read-only surface (`filterToolsForReadOnlyMode`) as
+  `ListTools`, omitting mutating tools and empty mutating-only groups so
+  generated docs match the active server surface.

@@ -17,24 +17,48 @@
 /** Default max bytes for tool responses (32 KiB). */
 export const DEFAULT_RESPONSE_BUDGET_BYTES = 32 * 1024;
 
-const TRUNCATION_NOTICE =
+export const RESPONSE_TRUNCATION_NOTICE =
   "\n\n[Truncated — response exceeded budget. Use limit/offset pagination or narrow your query to get smaller results.]";
+
+const TRUNCATION_NOTICE = RESPONSE_TRUNCATION_NOTICE;
+
+/** Distinguishes truncatable tool outputs from immutable tool definitions (#214). */
+export type TruncationTarget = "tool-result" | "tool-description";
+
+export interface TruncateResponseOptions {
+  /**
+   * What kind of text is being processed. `"tool-description"` is never trimmed
+   * because MCP clients may key tools by exact description text for routing (#214).
+   */
+  kind?: TruncationTarget;
+  /** Explicit opt-out that returns the text verbatim without trimming. */
+  allowTruncation?: boolean;
+}
 
 /**
  * Truncate a text response to fit within a byte budget.
  *
  * - Never splits a multi-byte UTF-8 character (uses TextEncoder/TextDecoder).
  * - Appends a clear truncation notice explaining how to fetch the rest.
- * - Returns the original text when it already fits.
+ * - Returns the original text verbatim when it already fits, or when
+ *   `options.kind === "tool-description"` / `options.allowTruncation === false`.
  *
- * @param text    The full response text.
+ * @param text      The full response text.
  * @param maxBytes  Maximum byte budget (default 32 KiB).
+ * @param options   Optional targeting/opt-out controls.
  * @returns The (possibly truncated) response.
  */
 export function truncateResponse(
   text: string,
   maxBytes: number = DEFAULT_RESPONSE_BUDGET_BYTES,
+  options: TruncateResponseOptions = {},
 ): string {
+  // Never truncate tool definition descriptions: some MCP clients key tools
+  // by exact description text for routing, so trimming alters the contract (#214).
+  if (options.kind === "tool-description" || options.allowTruncation === false) {
+    return text;
+  }
+
   const encoder = new TextEncoder();
   const encoded = encoder.encode(text);
 
@@ -78,6 +102,48 @@ export function truncateResponse(
 
   const truncated = decoder.decode(encoded.slice(0, cutLength));
   return truncated + TRUNCATION_NOTICE;
+}
+
+/** True when `text` carries the response truncation marker. */
+export function isTruncatedResponse(text: string): boolean {
+  return text.includes(RESPONSE_TRUNCATION_NOTICE.trim());
+}
+
+/**
+ * Return a tool definition's description verbatim for ListTools advertisement (#214).
+ *
+ * Unlike `truncateResponse`, this helper NEVER trims or shortens long
+ * descriptions — some MCP SDK clients key tools by exact description text.
+ * If a description already contains the truncation notice, it throws rather
+ * than advertising a silently altered contract.
+ */
+export function preserveToolDescription(toolName: string, description: string): string {
+  if (isTruncatedResponse(description)) {
+    throw new Error(
+      `Tool "${toolName}" description was truncated; tool definitions must be advertised verbatim ` +
+        `because MCP clients may key tools by exact description text.`,
+    );
+  }
+  return description;
+}
+
+/**
+ * Assert that an advertised tool description matches its canonical definition
+ * byte-for-byte and has not been truncated (#214).
+ */
+export function assertToolDescriptionIntact(
+  toolName: string,
+  advertisedDescription: string,
+  canonicalDescription: string,
+): void {
+  preserveToolDescription(toolName, advertisedDescription);
+  if (advertisedDescription !== canonicalDescription) {
+    throw new Error(
+      `Tool "${toolName}" advertised description drifted from its canonical definition ` +
+        `(advertised ${Buffer.byteLength(advertisedDescription, "utf-8")} bytes vs ` +
+        `canonical ${Buffer.byteLength(canonicalDescription, "utf-8")} bytes).`,
+    );
+  }
 }
 
 /**

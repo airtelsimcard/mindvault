@@ -86,7 +86,12 @@ import {
   mockSetListed,
   mockSetTags,
 } from "./mock.js";
-import { purchaseHistoryTool, recordPurchase } from "./purchaseHistory.js";
+import {
+  purchaseHistoryTool,
+  reconcilePurchaseHistoryForState,
+  recordPurchase,
+  resetPurchaseHistory,
+} from "./purchaseHistory.js";
 import {
   cancellableSleep,
   canceledToolResult,
@@ -425,6 +430,7 @@ function applyRestoredState(state: ProfileState): void {
   persistStateWithMigrationBackup(state);
   profiles = state.profiles;
   activeProfileName = state.activeProfile;
+  reconcilePurchaseHistoryForState(state);
 }
 
 export function backupState(passphrase: string, confirm: unknown = false): string {
@@ -595,12 +601,14 @@ export function resetState(all: boolean, confirm: unknown = false): string {
     } catch (err) {
       return `All profiles cleared from memory. Warning: could not delete state file (${STATE_FILE}): ${err}`;
     }
+    resetPurchaseHistory({ all: true });
     return `Reset complete. All profiles removed from memory and disk.\nState file: ${STATE_FILE}`;
   }
 
   const name = activeProfileName;
   delete profiles[name];
   saveState();
+  resetPurchaseHistory({ all: false, profile: name });
   return [
     `Profile "${name}" cleared (wallet and publisher API key removed).`,
     `Remaining profiles: ${Object.keys(profiles).length}.`,

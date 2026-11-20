@@ -6,8 +6,7 @@
  * developer's actual ~/.mindvault/state.json. Mock mode keeps the import of
  * index.ts free of network access.
  */
-import { existsSync } from "fs";
-import { mkdtempSync, rmSync } from "fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
 import { afterAll, beforeEach, describe, expect, it } from "vitest";
@@ -30,6 +29,9 @@ const {
   _setAgentWallet,
   _setAgentApiKey,
 } = await import("./index.js");
+
+const { listPurchases, recordPurchase } = await import("./purchaseHistory.js");
+const PURCHASES_FILE = join(resetHome, ".mindvault", "purchases.json");
 
 const testWallet = {
   publicKey: "GTESTPUBLICKEY000000000000000000000000000000000000000000",
@@ -135,5 +137,35 @@ describe("mindvault_reset — confirmed", () => {
     expect(resetState(false, "no")).toContain("Reset NOT performed");
     expect(resetState(false, 0)).toContain("Reset NOT performed");
     expect(listProfiles()).toContain(testWallet.publicKey);
+  });
+
+  it("rotates purchaseHistory epoch on reset so a stale backup cannot merge receipts (#211)", () => {
+    recordPurchase({
+      resourceId: "before-reset",
+      amount: "1.25",
+      network: "stellar:testnet",
+      txHash: "tx-before",
+      receiptRef: null,
+      profile: "default",
+    });
+    expect(listPurchases().map((r) => r.resourceId)).toEqual(["before-reset"]);
+    const stalePurchasesBackup = readFileSync(PURCHASES_FILE, "utf-8");
+
+    resetState(true, true);
+    expect(listPurchases()).toEqual([]);
+
+    // Restoring the stale pre-reset purchases.json over disk must not merge old receipts.
+    writeFileSync(PURCHASES_FILE, stalePurchasesBackup, { mode: 0o600 });
+    expect(listPurchases()).toEqual([]);
+
+    recordPurchase({
+      resourceId: "after-reset",
+      amount: "2.50",
+      network: "stellar:testnet",
+      txHash: "tx-after",
+      receiptRef: null,
+      profile: "default",
+    });
+    expect(listPurchases().map((r) => r.resourceId)).toEqual(["after-reset"]);
   });
 });
